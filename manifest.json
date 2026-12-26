@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.moorgv.protonvpn",
+  "name": "Proton VPN",
+  "version": "1.0.0",
+  "author": "moorgv",
+  "license": "MIT",
+  "description": "Proton VPN CLI controls, protection toggles, and searchable server browser",
+  "repository": "https://github.com/moorgv/omarchy-protonvpn-plugin",
+  "homepage": "https://github.com/moorgv/omarchy-protonvpn-plugin#readme",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Proton VPN",
+    "description": "Connection status, Kill Switch, NetShield, and searchable server browser",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 45
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds, 0 to disable)",
+        "min": 0,
+        "max": 3600,
+        "step": 5,
+        "defaultValue": 45
+      }
+    ]
+  }
+}
