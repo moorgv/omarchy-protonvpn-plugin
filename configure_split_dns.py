@@ -15,7 +15,7 @@ GLOBAL_DNS = Path("/etc/NetworkManager/conf.d/20-omarchy-dns.conf")
 RESOLVED = Path("/etc/systemd/resolved.conf")
 BACKUP_ROOT = Path("/var/lib/omarchy-protonvpn-dns")
 VPN_INTERFACE = Path("/sys/class/net/proton0")
-MANAGED_RESOLVED = "[Resolve]\nDNSOverTLS=no\n"
+ALLOWED_DOT_DISABLED = {"no", "false", "0", "off", "n", "f"}
 NMCLI = "/usr/bin/nmcli"
 SYSTEMCTL = "/usr/bin/systemctl"
 
@@ -60,11 +60,40 @@ def configured_servers(path):
 def validate_resolved(path):
     lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()
              if line.strip() and not line.lstrip().startswith(("#", ";"))]
-    if not lines or lines[0] != "[Resolve]" or not any(line.startswith("DNS=") for line in lines):
+    if not lines or lines[0] != "[Resolve]":
         raise RuntimeError("systemd-resolved does not contain Omarchy's expected DNS settings.")
-    if any("=" not in line or line.split("=", 1)[0] not in
-           {"DNS", "FallbackDNS", "DNSOverTLS"} for line in lines[1:]):
-        raise RuntimeError("systemd-resolved has custom settings; refusing to replace them.")
+    has_dns = False
+    dns_over_tls = None
+    seen_dot = False
+    for line in lines[1:]:
+        if "=" not in line:
+            raise RuntimeError("systemd-resolved has custom settings; refusing to replace them.")
+        key, value = (part.strip() for part in line.split("=", 1))
+        if key not in {"DNS", "FallbackDNS", "DNSOverTLS"}:
+            raise RuntimeError("systemd-resolved has custom settings; refusing to replace them.")
+        if key == "DNS":
+            has_dns = bool(value)
+        elif key == "DNSOverTLS":
+            if seen_dot:
+                raise RuntimeError("systemd-resolved has duplicate DNSOverTLS settings; refusing to replace them.")
+            seen_dot = True
+            if value == "opportunistic":
+                dns_over_tls = "opportunistic"
+            elif value.lower() in ALLOWED_DOT_DISABLED:
+                dns_over_tls = "no"
+            else:
+                raise RuntimeError(
+                    "systemd-resolved has strict or custom DNSOverTLS enabled; refusing to weaken or replace it."
+                )
+    if not has_dns:
+        raise RuntimeError("systemd-resolved does not contain Omarchy's expected DNS settings.")
+    return dns_over_tls
+
+
+def managed_resolved_content(dns_over_tls):
+    if dns_over_tls is None:
+        return "[Resolve]\n"
+    return f"[Resolve]\nDNSOverTLS={dns_over_tls}\n"
 
 
 def profile_servers(uuid):
@@ -107,7 +136,8 @@ def apply():
     if not GLOBAL_DNS.is_file() or not RESOLVED.is_file():
         raise RuntimeError("Select a DNS provider in Omarchy first; its configuration is missing.")
     servers = configured_servers(GLOBAL_DNS)
-    validate_resolved(RESOLVED)
+    dns_over_tls = validate_resolved(RESOLVED)
+    resolved_contents = managed_resolved_content(dns_over_tls)
     profiles = active_physical_profiles()
     devices = active_physical_devices()
     if not profiles or not devices:
@@ -128,7 +158,7 @@ def apply():
     original_mode = RESOLVED.stat().st_mode & 0o777
     try:
         GLOBAL_DNS.unlink()
-        atomic_write(RESOLVED, MANAGED_RESOLVED, original_mode)
+        atomic_write(RESOLVED, resolved_contents, original_mode)
         reload_dns(devices)
     except Exception:
         shutil.copy2(backup / "20-omarchy-dns.conf", GLOBAL_DNS)
@@ -139,6 +169,8 @@ def apply():
             pass
         raise
     print(f"Split DNS enabled. Backup: {backup}")
+    if dns_over_tls == "opportunistic":
+        print("Preserved DNSOverTLS=opportunistic in /etc/systemd/resolved.conf.")
     print("Reconnect Proton VPN. Omarchy's chosen DNS stays on the physical network profile.")
 
 

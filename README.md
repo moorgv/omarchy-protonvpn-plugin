@@ -129,7 +129,7 @@ When `install.py` detects `/etc/NetworkManager/conf.d/20-omarchy-dns.conf`:
 2. Run `python3 ~/.config/omarchy/plugins/io.github.moorgv.protonvpn/install.py --setup-only` and authorize the DNS step when prompted.
 3. Reconnect Proton VPN and verify resolution with `resolvectl query example.com`.
 
-The helper verifies your active Wi-Fi/Ethernet profile keeps the chosen DNS servers, backs up both system files to `/var/lib/omarchy-protonvpn-dns/`, removes the global NetworkManager override, clears the global `systemd-resolved` DNS, and reloads DNS services. Your chosen provider resumes automatically whenever the VPN disconnects.
+The helper verifies your active Wi-Fi/Ethernet profile keeps the chosen DNS servers, backs up both system files to `/var/lib/omarchy-protonvpn-dns/`, removes the global NetworkManager override, clears the global `systemd-resolved` `DNS=`/`FallbackDNS=` entries while preserving Omarchy's `DNSOverTLS` setting (`opportunistic` or `no`), and reloads DNS services. If strict encrypted DNS (`DNSOverTLS=yes`) or other custom `systemd-resolved` settings are present, the helper refuses to modify `/etc/systemd/resolved.conf`. Your chosen provider resumes automatically whenever the VPN disconnects.
 
 If you change DNS providers in Omarchy later, rerun the setup helper. To revert split DNS, re-select your provider in Omarchy's Network panel or run `omarchy dns Cloudflare`.
 

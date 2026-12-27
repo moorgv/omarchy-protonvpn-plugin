@@ -1,3 +1,4 @@
+import fcntl
 import importlib.util
 import json
 import os
@@ -5,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -194,6 +196,130 @@ class BridgeTests(unittest.TestCase):
                  patch.object(bridge.subprocess, "run", side_effect=FileNotFoundError):
                 with self.assertRaisesRegex(RuntimeError, "not installed"):
                     bridge.run_cli("status")
+
+    def test_bridge_lock_uses_valid_runtime_dir_and_falls_back_to_private_dir(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            runtime_dir = root / "runtime"
+            runtime_dir.mkdir(mode=0o700)
+            os.chmod(runtime_dir, 0o700)
+            fallback_dir = root / "fallback"
+
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(runtime_dir)}, clear=False), \
+                 patch.object(bridge, "FALLBACK_LOCK_DIR", fallback_dir):
+                self.assertEqual(bridge.lock_path(), runtime_dir / bridge.LOCK_NAME)
+                with bridge.bridge_lock(timeout=1.0):
+                    lock_file = runtime_dir / bridge.LOCK_NAME
+                    self.assertTrue(lock_file.is_file())
+                    self.assertEqual(lock_file.stat().st_mode & 0o777, 0o600)
+
+            # Group/world-accessible runtime dir must be rejected in favor of private fallback
+            insecure_runtime = root / "insecure-runtime"
+            insecure_runtime.mkdir(mode=0o755)
+            os.chmod(insecure_runtime, 0o755)
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(insecure_runtime)}, clear=False), \
+                 patch.object(bridge, "FALLBACK_LOCK_DIR", fallback_dir):
+                self.assertEqual(bridge.lock_path(), fallback_dir / bridge.LOCK_NAME)
+                self.assertNotIn(tempfile.gettempdir(), str(bridge.lock_path()).replace(str(root), ""))
+                with bridge.bridge_lock(timeout=1.0):
+                    self.assertEqual(fallback_dir.stat().st_mode & 0o777, 0o700)
+                    self.assertTrue((fallback_dir / bridge.LOCK_NAME).is_file())
+
+            # Missing XDG_RUNTIME_DIR also uses private fallback, never /tmp
+            env_without_runtime = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
+            with patch.dict(os.environ, env_without_runtime, clear=True), \
+                 patch.object(bridge, "FALLBACK_LOCK_DIR", fallback_dir):
+                self.assertEqual(bridge.lock_path(), fallback_dir / bridge.LOCK_NAME)
+
+            # Permissive lock file mode is tightened to 0600, and symlinked fallback dir is rejected
+            lock_file = runtime_dir / bridge.LOCK_NAME
+            os.chmod(lock_file, 0o644)
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(runtime_dir)}, clear=False):
+                with bridge.bridge_lock(timeout=1.0):
+                    self.assertEqual(lock_file.stat().st_mode & 0o777, 0o600)
+
+            symlink_fallback = root / "fallback-link"
+            os.symlink(fallback_dir, symlink_fallback)
+            with patch.dict(os.environ, env_without_runtime, clear=True), \
+                 patch.object(bridge, "FALLBACK_LOCK_DIR", symlink_fallback):
+                with self.assertRaisesRegex(RuntimeError, "symlink"):
+                    with bridge.bridge_lock(timeout=1.0):
+                        pass
+
+    def test_bridge_lock_rejects_symlink_fifo_hardlink_and_foreign_owner(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            runtime_dir = root / "runtime"
+            runtime_dir.mkdir(mode=0o700)
+            os.chmod(runtime_dir, 0o700)
+            lock_file = runtime_dir / bridge.LOCK_NAME
+
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(runtime_dir)}, clear=False):
+                # Symlink
+                target = root / "real"
+                target.write_text("x", encoding="utf-8")
+                os.symlink(target, lock_file)
+                with self.assertRaisesRegex(RuntimeError, "symlink"):
+                    with bridge.bridge_lock(timeout=0.5):
+                        pass
+                lock_file.unlink()
+
+                # FIFO (non-regular file)
+                os.mkfifo(lock_file, 0o600)
+                with self.assertRaisesRegex(RuntimeError, "regular file"):
+                    with bridge.bridge_lock(timeout=0.5):
+                        pass
+                lock_file.unlink()
+
+                # Hardlink (multiple links)
+                os.link(target, lock_file)
+                with self.assertRaisesRegex(RuntimeError, "multiple links"):
+                    with bridge.bridge_lock(timeout=0.5):
+                        pass
+                lock_file.unlink()
+
+                # Foreign owner simulated via fstat
+                lock_file.touch(mode=0o600)
+                real_fstat = os.fstat
+                call_count = {"n": 0}
+
+                def fake_fstat(fd):
+                    st = real_fstat(fd)
+                    call_count["n"] += 1
+                    if call_count["n"] == 2:
+                        # 1st call is directory fstat, 2nd is lock file fstat
+                        return os.stat_result((
+                            st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                            st.st_uid + 1, st.st_gid, st.st_size,
+                            st.st_atime, st.st_mtime, st.st_ctime,
+                        ))
+                    return st
+
+                with patch.object(bridge.os, "fstat", side_effect=fake_fstat):
+                    with self.assertRaisesRegex(RuntimeError, "owned by the current user"):
+                        with bridge.bridge_lock(timeout=0.5):
+                            pass
+
+    def test_bridge_lock_times_out_when_held(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runtime_dir = Path(folder) / "runtime"
+            runtime_dir.mkdir(mode=0o700)
+            os.chmod(runtime_dir, 0o700)
+            lock_file = runtime_dir / bridge.LOCK_NAME
+            held_fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                started = time.monotonic()
+                with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(runtime_dir)}, clear=False):
+                    with self.assertRaisesRegex(RuntimeError, "Timed out"):
+                        with bridge.bridge_lock(timeout=0.15):
+                            pass
+                elapsed = time.monotonic() - started
+                self.assertGreaterEqual(elapsed, 0.1)
+                self.assertLess(elapsed, 2.0)
+            finally:
+                fcntl.flock(held_fd, fcntl.LOCK_UN)
+                os.close(held_fd)
 
 
 class InstallerTests(unittest.TestCase):
@@ -420,9 +546,47 @@ class SplitDnsTests(unittest.TestCase):
              patch.object(dns_setup, "reload_dns") as reload_call:
             dns_setup.apply()
         self.assertFalse(self.global_dns.exists())
-        self.assertEqual(self.resolved.read_text(), dns_setup.MANAGED_RESOLVED)
+        self.assertEqual(self.resolved.read_text(), "[Resolve]\nDNSOverTLS=opportunistic\n")
         self.assertEqual(len(list(self.backups.iterdir())), 1)
         reload_call.assert_called_once_with(["wlan0"])
+
+    def test_preserves_disabled_and_omitted_dns_over_tls(self):
+        cases = (
+            ("[Resolve]\nDNS=1.1.1.1\nDNSOverTLS=no\n", "[Resolve]\nDNSOverTLS=no\n"),
+            ("[Resolve]\nDNS=1.1.1.1\nFallbackDNS=9.9.9.9\n", "[Resolve]\n"),
+        )
+        for initial, expected in cases:
+            with self.subTest(initial=initial):
+                self.global_dns.write_text(
+                    "# Managed by omarchy-dns.\n[global-dns]\n[global-dns-domain-*]\n"
+                    "servers=1.1.1.1,1.0.0.1\n")
+                self.resolved.write_text(initial)
+                with patch.object(dns_setup, "active_physical_profiles", return_value=["wifi-uuid"]), \
+                     patch.object(dns_setup, "active_physical_devices", return_value=["wlan0"]), \
+                     patch.object(dns_setup, "profile_servers", return_value={"1.1.1.1"}), \
+                     patch.object(dns_setup, "reload_dns"):
+                    dns_setup.apply()
+                self.assertFalse(self.global_dns.exists())
+                self.assertEqual(self.resolved.read_text(), expected)
+
+    def test_refuses_to_weaken_strict_or_duplicate_dns_over_tls(self):
+        cases = (
+            "[Resolve]\nDNS=1.1.1.1\nDNSOverTLS=yes\n",
+            "[Resolve]\nDNS=1.1.1.1\nDNSOverTLS=true\n",
+            "[Resolve]\nDNS=1.1.1.1\nDNSOverTLS=1\n",
+            "[Resolve]\nDNS=1.1.1.1\nDNSOverTLS=on\n",
+            "[Resolve]\nDNS=1.1.1.1\nDNSOverTLS=YES\n",
+            "[Resolve]\nDNS=1.1.1.1\nDNSOverTLS=\n",
+            "[Resolve]\nDNS=1.1.1.1\nDNSOverTLS=opportunistic\nDNSOverTLS=yes\n",
+            "[Resolve]\nDNS=1.1.1.1\nDNSOverTLS=no\nDNSOverTLS=no\n",
+        )
+        for content in cases:
+            with self.subTest(content=content):
+                self.resolved.write_text(content)
+                with self.assertRaisesRegex(RuntimeError, "DNSOverTLS"):
+                    dns_setup.apply()
+                self.assertTrue(self.global_dns.exists())
+                self.assertEqual(self.resolved.read_text(), content)
 
     def test_refuses_when_physical_profile_would_lose_selected_dns(self):
         original = self.resolved.read_text()

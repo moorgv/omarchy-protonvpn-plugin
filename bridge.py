@@ -2,19 +2,25 @@
 
 import asyncio
 from contextlib import contextmanager
+import errno
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
-import tempfile
+import time
 
 CLI = "/usr/bin/protonvpn"
 KEYRING_OVERRIDE = "keyring=json"
 PROTON_CONFIG_DIR = Path.home() / ".config" / "Proton"
+FALLBACK_LOCK_DIR = Path.home() / ".cache" / "omarchy-protonvpn"
+LOCK_NAME = "omarchy-protonvpn.lock"
+LOCK_TIMEOUT = 30.0
+LOCK_POLL_INTERVAL = 0.05
 SERVER_NAME = re.compile(r"[A-Za-z0-9#-]{1,64}\Z")
 COUNTRY = re.compile(r"[A-Za-z]{2}\Z")
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
@@ -50,24 +56,101 @@ def proton_env(base=None):
     return env
 
 
+def _open_private_dir(path, create=False):
+    path = Path(path)
+    if create:
+        if path.is_symlink():
+            raise RuntimeError("Lock directory must not be a symlink.")
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    dir_fd = os.open(path, flags)
+    try:
+        dir_stat = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dir_stat.st_mode) or dir_stat.st_uid != os.geteuid():
+            raise RuntimeError("Lock directory must be owned by the current user.")
+        if dir_stat.st_mode & 0o077:
+            if not create:
+                raise RuntimeError("Lock directory must not be accessible to other users.")
+            os.fchmod(dir_fd, 0o700)
+            dir_stat = os.fstat(dir_fd)
+            if dir_stat.st_mode & 0o077:
+                raise RuntimeError("Lock directory permissions could not be secured.")
+        return dir_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
+
+
+def open_lock_dir():
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        runtime_dir = Path(runtime)
+        if runtime_dir.is_absolute():
+            try:
+                return _open_private_dir(runtime_dir, create=False)
+            except (OSError, RuntimeError):
+                pass
+    return _open_private_dir(FALLBACK_LOCK_DIR, create=True)
+
+
 def lock_path():
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if runtime:
         runtime_dir = Path(runtime)
-        if runtime_dir.is_dir() and not runtime_dir.is_symlink() and runtime_dir.stat().st_uid == os.geteuid():
-            return runtime_dir / "omarchy-protonvpn.lock"
-    return Path(tempfile.gettempdir()) / f"omarchy-protonvpn-{os.geteuid()}.lock"
+        if runtime_dir.is_absolute():
+            try:
+                dir_fd = _open_private_dir(runtime_dir, create=False)
+                os.close(dir_fd)
+                return runtime_dir / LOCK_NAME
+            except (OSError, RuntimeError):
+                pass
+    return FALLBACK_LOCK_DIR / LOCK_NAME
 
 
 @contextmanager
-def bridge_lock():
-    fd = os.open(lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
+def bridge_lock(timeout=LOCK_TIMEOUT):
+    dir_fd = open_lock_dir()
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fd = os.open(LOCK_NAME, flags, 0o600, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RuntimeError("Lock file must not be a symlink.") from exc
+        raise
+    finally:
+        os.close(dir_fd)
+    locked = False
+    try:
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise RuntimeError("Lock file must be a regular file.")
+        if file_stat.st_uid != os.geteuid():
+            raise RuntimeError("Lock file must be owned by the current user.")
+        if file_stat.st_nlink != 1:
+            raise RuntimeError("Lock file must not have multiple links.")
+        if file_stat.st_mode & 0o077:
+            os.fchmod(fd, 0o600)
+            if os.fstat(fd).st_mode & 0o077:
+                raise RuntimeError("Lock file permissions could not be secured.")
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("Timed out waiting for another Proton VPN operation to finish.") from exc
+                time.sleep(min(LOCK_POLL_INTERVAL, remaining))
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if locked:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
 
